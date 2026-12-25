@@ -1,0 +1,158 @@
+namespace dsl
+
+@derive(std.Json)
+pub struct Limits {
+    speed: f64, accel: f64, flow: f64, filament: f64, density: f64,
+    width: f64, depth: f64, height: f64, factor: f64,
+}
+
+@derive(std.Json)
+pub struct Report {
+    moves: u64 = 0, arcs: u64 = 0, unsupported_arcs: u64 = 0, ignored: u64 = 0, malformed: u64 = 0,
+    bounds_violations: u64 = 0, first_violation_line: u64 = 0,
+    distance_mm: f64 = 0.0, deposited_mm3: f64 = 0.0, mass_g: f64 = 0.0,
+    peak_requested_flow_mm3_s: f64 = 0.0, peak_speed_mm_s: f64 = 0.0,
+    speed_limited: u64 = 0, flow_limited: u64 = 0, accel_limited: u64 = 0,
+    motion_floor_s: f64 = 0.0, stop_each_move_s: f64 = 0.0,
+    scaled_stop_each_move_s: f64 = 0.0, fastest_stop_each_move_s: f64 = 0.0,
+    x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0,
+}
+
+fn time_for(d: f64, v: f64, a: f64) -> f64 {
+    if v * v >= d * a { 2.0 * std.f64.sqrt(d / a) }
+    else { d / v + v / a }
+}
+
+fn coord(v: f64, old: f64, relative: bool) -> f64 {
+    if relative { old + v } else { v }
+}
+
+// One pass, no allocations per move. Distances in mm and time in seconds.
+pub fn simulate(src: [u8], limits: Limits) -> Report {
+    let r = Report {}
+    let rel = false
+    let erel = false
+    let e = 0.0
+    let retract = 0.0
+    let feed = 0.0
+    let accel = limits.accel
+    let unit = 1.0
+    let area = 0.7853981633974483 * limits.filament * limits.filament
+    let offset: u64 = 0
+    let line: u64 = 0
+    while offset < src.len() {
+        line += 1
+        let end = std.bytes.find_byte(src, offset, src.len(), 10u8)
+        let i = offset
+        offset = end + 1
+        if end - i >= 24 && src[i] == 83u8 {
+            let marker: [u8] = "SET_VELOCITY_LIMIT ACCEL="
+            if end - i >= marker.len() && src[i..i + marker.len()] == marker {
+                let first = i + marker.len()
+                let last = std.bytes.find_byte(src, first, end, 32u8)
+                let a = (try std.num.parse_f64_bytes(src[first..last])).ok() ?? 0.0
+                if a > 0.0 { accel = std.num.min(limits.accel, a) }
+                else { r.malformed += 1 }
+                continue
+            }
+        }
+        let cx = 0.0
+        let cy = 0.0
+        let x = r.x
+        let y = r.y
+        let z = r.z
+        let next_e = e
+        let next_feed = feed
+        let cmd = -1.0
+        let bad = false
+        while i < end {
+            let c = src[i]
+            i += 1
+            if c == ';' || c == '*' { break }
+            if c <= 32u8 { continue }
+            if c == '(' {
+                while i < end && src[i] != ')' { i += 1 }
+                i += 1
+                continue
+            }
+            let start = i
+            while i < end {
+                let b = src[i]
+                if (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '+' { i += 1 }
+                else { break }
+            }
+            let .Some(v) = (try std.num.parse_f64_bytes(src[start..i])).ok() else { bad = true; break }
+            if std.f64.abs(v) > 1000000000.0 { bad = true; break }
+            if c == 'G' || c == 'g' { cmd = v }
+            else if c == 'M' || c == 'm' { cmd = 1000.0 + v }
+            else if c == 'I' || c == 'i' { cx = v * unit }
+            else if c == 'J' || c == 'j' { cy = v * unit }
+            else if c == 'X' || c == 'x' { x = coord(v * unit, x, rel && cmd != 92.0) }
+            else if c == 'Y' || c == 'y' { y = coord(v * unit, y, rel && cmd != 92.0) }
+            else if c == 'Z' || c == 'z' { z = coord(v * unit, z, rel && cmd != 92.0) }
+            else if c == 'E' || c == 'e' { next_e = coord(v * unit, e, erel && cmd != 92.0) }
+            else if c == 'F' || c == 'f' { next_feed = v * unit / 60.0 }
+            else if c != 'N' && c != 'n' && cmd < 0.0 { bad = true; break }
+        }
+        if bad { if cmd < 0.0 { r.ignored += 1 } else { r.malformed += 1 }; continue }
+        if cmd < 0.0 { continue }
+        if cmd == 90.0 || cmd == 91.0 { rel = cmd == 91.0; continue }
+        if cmd == 1082.0 || cmd == 1083.0 { erel = cmd == 1083.0; continue }
+        if cmd == 20.0 || cmd == 21.0 { unit = if cmd == 20.0 { 25.4 } else { 1.0 }; continue }
+        if cmd == 92.0 { r.x = x; r.y = y; r.z = z; e = next_e; continue }
+        if cmd != 0.0 && cmd != 1.0 && cmd != 2.0 && cmd != 3.0 { r.ignored += 1; continue }
+        feed = next_feed
+        let dx = x - r.x
+        let dy = y - r.y
+        let dz = z - r.z
+        let de = next_e - e
+        r.x = x; r.y = y; r.z = z; e = next_e
+        let length = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        let arc_limit = limits.speed
+        if cmd == 2.0 || cmd == 3.0 {
+            let radius = std.f64.sqrt(cx * cx + cy * cy)
+            let ex = dx - cx
+            let ey = dy - cy
+            if radius > 0.0 && std.f64.abs(std.f64.sqrt(ex * ex + ey * ey) - radius) <= 0.1 {
+                let angle = std.f64.atan2(cy * ex - cx * ey, -cx * ex - cy * ey)
+                if cmd == 2.0 { angle = -angle }
+                if angle <= 0.0 { angle += 2.0 * std.f64.PI }
+                let planar = angle * radius
+                length = std.f64.sqrt(planar * planar + dz * dz)
+                arc_limit = std.num.min(arc_limit, std.f64.sqrt(accel * radius))
+                r.arcs += 1
+            } else { r.unsupported_arcs += 1 }
+        }
+        let volume = std.num.max(0.0, de - retract) * area
+        retract = std.num.max(0.0, retract - de)
+        r.deposited_mm3 += volume
+        if length == 0.0 { continue }
+        r.moves += 1
+        r.distance_mm += length
+        if x < 0.0 || y < 0.0 || z < 0.0 || x > limits.width || y > limits.depth || z > limits.height {
+            r.bounds_violations += 1
+            if r.first_violation_line == 0 { r.first_violation_line = line }
+        }
+        if feed <= 0.0 { r.malformed += 1; continue }
+        let required = volume * feed / length
+        r.peak_requested_flow_mm3_s = std.num.max(r.peak_requested_flow_mm3_s, required)
+        let ceiling = arc_limit
+        if volume > 0.0 { ceiling = std.num.min(ceiling, limits.flow * length / volume) }
+        let v = std.num.min(feed, ceiling)
+        if feed > limits.speed { r.speed_limited += 1 }
+        if required > limits.flow { r.flow_limited += 1 }
+        if v * v > length * accel { r.accel_limited += 1 }
+        r.peak_speed_mm_s = std.num.max(r.peak_speed_mm_s, std.num.min(v, std.f64.sqrt(length * accel)))
+        r.motion_floor_s += length / v
+        r.stop_each_move_s += time_for(length, v, accel)
+        r.scaled_stop_each_move_s += time_for(length, std.num.min(feed * limits.factor, ceiling), accel)
+        r.fastest_stop_each_move_s += time_for(length, ceiling, accel)
+    }
+    r.mass_g = r.deposited_mm3 * limits.density / 1000.0
+    r
+}
+test "Trapezoid and triangle motion" {
+    assert time_for(100.0, 10.0, 10.0) == 11.0
+    assert time_for(1.0, 100.0, 4.0) == 1.0
+}
+

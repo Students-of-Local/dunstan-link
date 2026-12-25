@@ -1,0 +1,189 @@
+namespace dsl
+
+@derive(std.Json)
+pub struct Request {
+    method: str,
+    path: str,
+    body: str,
+    confirm: bool,
+}
+
+fn read(path: str) -> Request {
+    Request { method: "GET", path: path.clone(), body: "", confirm: false }
+}
+fn action(path: str, body: str) -> Request {
+    Request { method: "POST", path: path.clone(), body: body.clone(), confirm: true }
+}
+fn wire(line: str, confirm: bool) -> Request {
+    Request { method: "WRITE", path: "", body: line.clone(), confirm: confirm }
+}
+fn reject() -> Request {
+    Request { method: "ERROR", path: "", body: "Unsupported operation or invalid argument", confirm: false }
+}
+fn script(profile: str, line: str) -> Request {
+    if line.trim().is_empty() { return reject() }
+    let q = std.json.encode(line)
+    if profile == "moonraker" { return action("/printer/gcode/script", "{\"script\":$q}") }
+    if profile == "octoprint" { return action("/api/printer/command", "{\"command\":$q}") }
+    if profile == "websocket" { return wire(line, true) }
+    wire("$line\n", true)
+}
+fn job(profile: str, op: str) -> Request {
+    if profile == "moonraker" { return action("/printer/print/$op", "") }
+    if profile == "octoprint" {
+        if op == "cancel" { return action("/api/job", "{\"command\":\"cancel\"}") }
+        return action("/api/job", "{\"command\":\"pause\",\"action\":\"$op\"}")
+    }
+    if profile == "grbl" {
+        if op == "pause" { return wire("!", true) }
+        if op == "resume" { return wire("~", true) }
+    }
+    if profile == "marlin" {
+        if op == "pause" { return wire("M25\n", true) }
+        if op == "resume" { return wire("M24\n", true) }
+        if op == "cancel" { return wire("M524\n", true) }
+    }
+    reject()
+}
+fn setting(profile: str, op: str, value: str) -> Request {
+    let n = (try std.num.parse_u64(value)).ok() ?? 9999
+    if op == "fan" && n <= 100 {
+        let pwm = (n * 255 + 50) / 100
+        return script(profile, "M106 S$pwm")
+    }
+    if op == "speed" && n > 0 && n <= 200 { return script(profile, "M220 S$n") }
+    if op == "bed" && n <= 100 { return script(profile, "M140 S$n") }
+    if op == "nozzle" && n <= 300 { return script(profile, "M104 S$n") }
+    reject()
+}
+pub fn plan(profile: str, op: str, value: str) -> Request {
+    if profile == "moonraker" && (op == "fan" || op == "speed" || op == "bed" || op == "nozzle") {
+        return setting(profile, op, value)
+    }
+    if profile == "ipp" {
+        if op == "status" { return Request { method: "IPP", path: "11", body: "", confirm: false } }
+        if op == "jobs" { return Request { method: "IPP", path: "10", body: "", confirm: false } }
+        if op == "print" && !value.is_empty() { return Request { method: "IPP", path: "2", body: value.clone(), confirm: true } }
+        if op == "cancel" && ((try std.num.parse_u64(value)).ok() ?? 0) > 0 {
+            return Request { method: "IPP", path: "8", body: value.clone(), confirm: true }
+        }
+        return reject()
+    }
+    if profile == "jetdirect" {
+        if op == "print" && !value.is_empty() { return Request { method: "BINARY", path: "", body: value.clone(), confirm: true } }
+        return reject()
+    }
+    if profile != "moonraker" && profile != "octoprint" && profile != "grbl" && profile != "marlin" && profile != "websocket" && profile != "raw" { return reject() }
+    if op == "send" { return script(profile, value) }
+    if op == "pause" || op == "resume" || op == "cancel" { return job(profile, op) }
+    if profile == "moonraker" {
+        match op {
+            "status" => read("/printer/objects/query?webhooks=state&print_stats&virtual_sdcard=progress&extruder=temperature,target&heater_bed=temperature,target&temperature_sensor%20chamber_temp=temperature&toolhead=position,homed_axes&output_pin%20LED=value&box=state"),
+            "files" => read("/server/files/list?root=gcodes"),
+            "history" => read("/server/history/list?limit=25"),
+            "queue" => read("/server/job_queue/status"),
+            "cfs" => read("/printer/objects/query?box&filament_rack"),
+            "mesh" => read("/printer/objects/query?bed_mesh"),
+            "macros" => read("/printer/gcode/help"),
+            "objects" => read("/printer/objects/list"),
+            "console" => read("/server/gcode_store?count=30"),
+            "start" => {
+                if value.is_empty() || value.contains("..") || value.starts_with("/") { return reject() }
+                let name = std.json.encode(value)
+                action("/printer/print/start", "{\"filename\":$name}")
+            },
+            "enqueue" => {
+                if value.is_empty() || value.contains("..") || value.starts_with("/") { return reject() }
+                let name = std.json.encode(value)
+                action("/server/job_queue/job", "{\"filenames\":[$name]}")
+            },
+            "upload" => action("/server/files/upload", ""),
+            "info" => read("/server/files/metadata?filename="),
+            "download" => read("/server/files/gcodes/"),
+            "delete" => Request { method: "DELETE", path: "/server/files/gcodes/", body: "", confirm: true },
+            "light-on" => script(profile, "SET_PIN PIN=LED VALUE=1"),
+            "light-off" => script(profile, "SET_PIN PIN=LED VALUE=0"),
+            "cool" => script(profile, "TURN_OFF_HEATERS"),
+            "home" => script(profile, "G28"),
+            "stop" => action("/printer/emergency_stop", ""),
+            _ => reject(),
+        }
+    } else if profile == "octoprint" {
+        match op {
+            "status" => read("/api/printer"),
+            "files" => read("/api/files/local"),
+            "upload" => action("/api/files/local", ""),
+            "job" => read("/api/job"),
+            "home" => script(profile, "G28"),
+            _ => reject(),
+        }
+    } else if op == "status" && profile == "grbl" { wire("?", false) }
+    else if op == "status" && profile == "marlin" { wire("M105\n", false) }
+    else if op == "home" && profile == "marlin" { script(profile, "G28") }
+    else { reject() }
+}
+test "Realtime GRBL is not line buffered" {
+    assert plan("grbl", "pause", "").body == "!"
+    assert plan("grbl", "status", "").body == "?"
+    assert plan("grbl", "cancel", "").method == "ERROR"
+}
+test "Only reads bypass confirmation" {
+    assert plan("moonraker", "start", "part.gcode").confirm
+    assert plan("marlin", "send", "G28").confirm
+    assert !plan("moonraker", "status", "").confirm
+    assert plan("moonraker", "start", "../x").method == "ERROR"
+}
+test "Limits and exact framing" {
+    assert plan("moonraker", "bed", "101").method == "ERROR"
+    assert plan("moonraker", "fan", "50").body.contains("M106 S128")
+    assert plan("moonraker", "delete", "test.gcode").confirm
+    assert plan("marlin", "status", "").body == "M105\n"
+    assert plan("websocket", "send", "hello").body == "hello"
+}
+
+test "IPP operation identifiers and confirmations" {
+    assert plan("ipp", "status", "").path == "11"
+    assert plan("ipp", "print", "page.pdf").confirm
+    assert plan("ipp", "cancel", "").method == "ERROR"
+    assert plan("jetdirect", "print", "raw.pcl").confirm
+    assert plan("unknown", "send", "G0").method == "ERROR"
+}
+fn usage() -> str {
+    let s = "dsl  /  Dunstan Link\n\n"
+    s.push("  dsl simulate FILE | optimize FILE [--speed 200 --accel 3000 --flow 12 --factor 1.25]\n")
+    s.push("  dsl list | ports | use NAME | remove NAME\n")
+    s.push("  dsl add NAME PROFILE ADDRESS [BAUD]\n")
+    s.push("  dsl [--device NAME] status | native | watch [SECONDS] | wait [SECONDS]\n")
+    s.push("  dsl --profile PROFILE --address ADDRESS [--baud RATE] COMMAND\n")
+    s.push("  dsl simulate FILE | optimize FILE [--speed 200 --accel 3000 --flow 12 --factor 1.25]\n")
+    s.push("  dsl listen [SECONDS] | shell | send TEXT\n")
+    s.push("  dsl files | history | queue | cfs | mesh | macros | objects | console | job\n")
+    s.push("  dsl upload LOCAL | download REMOTE LOCAL | info REMOTE | delete REMOTE\n")
+    s.push("  dsl start REMOTE | enqueue REMOTE | pause | resume | cancel | stop\n")
+    s.push("  dsl home | cool | light-on | light-off | nozzle C | bed C | fan PCT | speed PCT\n")
+    s.push("  dsl jobs | print LOCAL [--format MIME] | cancel JOB_ID\n")
+    s.push("  dsl plan PROFILE OPERATION [VALUE]\n\n")
+    s.push("Profiles: moonraker, octoprint, grbl, marlin, raw, websocket, ipp, jetdirect.\n")
+    s.push("Options: --json, --dry-run, --yes. Machine writes require --yes.\n")
+    s
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Stdio.read_all_bytes(268435456)?.to_str()?
+    if raw.starts_with("{") {
+        let end = std.bytes.find_byte(raw, 0, raw.len(), 10u8)
+        let config = std.json.decode<Limits>(raw[0..end])?
+        let bytes: [u8] = raw
+        let report = simulate(bytes[end + 1..raw.len()], config)
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        return
+    }
+    let args = raw.split("\n")
+    if args.len() >= 2 {
+        let value = if args.len() > 2 { args[2].clone() } else { "" }
+        std.sys.Stdio.write_out(std.json.encode(plan(args[0], args[1], value)))?
+    } else {
+        std.sys.Stdio.write_out(usage())?
+    }
+}
+
+

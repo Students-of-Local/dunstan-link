@@ -1,0 +1,12 @@
+{
+  "name": "@students-of-local/dunstan-link",
+  "version": "0.1.0",
+  "description": "Headless Blood machine CLI for agents, printers, CNC and laser controllers",
+  "bin": {"dsl":"./dsl.mjs"},
+  "type":"module",
+  "engines":{"node":">=22.18.0"},
+  "repository":"github:Students-of-Local/dunstan-link",
+  "files":["*.mjs","*.blood","dsl.wasm","README.md"],
+  "scripts":{"test":"node test.mjs && node --test checks.mjs","build":"blood check && blood test --engine vm && blood build --target wasm32-wasi -o dsl.wasm"},
+  "optionalDependencies":{"serialport":"13.0.0"}
+}
