@@ -1,0 +1,194 @@
+namespace dsl
+
+// Return false when the read deadline expires, fail on EOF only where a complete
+// response is required. A nonblocking socket prevents an idle device hanging an agent.
+fn receive(fd: std.os.Fd, mut data: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    while std.sys.Clock.now() < deadline {
+        let got = try { std.sys.Net.recv_upto(fd,mut data,65536)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .WouldBlock { fail std.sys.IoError { kind:kind, path:path } }
+                99999u64
+            },
+        }
+        if got != 99999 { return got > 0 }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+fn entropy(size: u64) -> Vec<u8> needs { std.sys.Random } fails { Problem } {
+    let .Some(data) = (try std.sys.Random.bytes(size)).ok() else { fail Problem { message:"No system randomness" } }
+    data
+}
+
+fn accept_key(key: str) -> str {
+    let challenge = "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let digest = std.crypto.sha1(challenge)
+    std.enc.base64_str(digest,.Standard)
+}
+
+fn header_end(buf: [u8]) -> u64 {
+    let i: u64 = 0
+    while i+3 < buf.len() {
+        if buf[i] == 13 && buf[i+1] == 10 && buf[i+2] == 13 && buf[i+3] == 10 { return i+4 }
+        i += 1
+    }
+    0
+}
+
+fn handshake(fd: std.os.Fd, endpoint: Endpoint) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, std.Malformed } {
+    let key = std.enc.base64_str(entropy(16)?.view_of(),.Standard)
+    let path = if endpoint.prefix.is_empty() { "/" } else { endpoint.prefix.clone() }
+    let h = "GET $path HTTP/1.1\r\nHost: ${endpoint.server}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n"
+    std.sys.Net.send(fd,h)?
+    std.sys.Net.set_nonblocking(fd,true)?
+    let data = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now()+6000000000u64
+    while header_end(data.view_of()) == 0 {
+        require(data.len() < 32768 && receive(fd,mut data,until)?,"Incomplete WebSocket handshake")?
+    }
+    let end = header_end(data.view_of())
+    let b = data.view_of()
+    let hlines = std.text.from_utf8_slice(b[0..end])?.lines()
+    require(hlines[0].starts_with("HTTP/1.1 101 "),"WebSocket upgrade failed")?
+    let verified = false
+    for line in hlines {
+        if std.text.ascii_lower_str(line).starts_with("sec-websocket-accept:") {
+            verified = line[21..line.len()].trim() == accept_key(key)
+        }
+    }
+    require(verified,"WebSocket response key mismatch")?
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b[end..b.len()])
+    payload
+}
+
+fn frame(payload: [u8], mask: [u8], opcode: u8) -> std.bytes.Bytes fails { Problem } {
+    let b = std.bytes.Bytes.new()
+    let n = payload.len()
+    require(n <= 65535 && mask.len() == 4,"Invalid client frame")?
+    b.push_byte(128u8 | opcode)
+    if n < 126 { b.push_byte(128u8 | n.to_u8()) }
+    else { b.push_byte(254); b.push_u16_be(n.to_u16()) }
+    b.push_bytes(mask)
+    let i: u64 = 0
+    while i < n { b.push_byte(payload[i] ^ mask[i%4]); i += 1 }
+    b
+}
+
+fn send_text(fd: std.os.Fd, ws: bool, text: str) needs { std.sys.Net, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if ws {
+        let packet = frame(text,entropy(4)?.view_of(),1)?
+        std.sys.Net.send(fd,packet.view_of())?
+    } else { std.sys.Net.send(fd,text)? }
+}
+
+fn read_frames(fd: std.os.Fd, mut data: std.bytes.Bytes, ws: bool, native: bool, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    while true {
+        let b = data.view_of()
+        let i: u64 = 0
+        if !ws && !b.is_empty() {
+            let text = std.text.from_utf8_slice(b)?
+            emit("{\"frame\":${std.json.encode(text)}}")?
+            i = b.len()
+        }
+        while ws && i+2 <= b.len() {
+            let op = b[i] & 15u8
+            require(b[i+1] < 128 && b[i] >= 128,"Masked or fragmented server frame")?
+            let n = b[i+1].to_u64()
+            let pos = i+2
+            if n == 126 {
+                if pos+2 > b.len() { break }
+                n = std.bytes.load_u16_be(b,pos).to_u64()
+                pos += 2
+            } else if n == 127 {
+                if pos+8 > b.len() { break }
+                n = std.bytes.load_u64_be(b,pos)
+                pos += 8
+            }
+            require(n <= 8388608,"Frame exceeds 8 MiB")?
+            if pos+n > b.len() { break }
+            let payload = b[pos..pos+n]
+            if op == 8 { require(!native,"WebSocket closed before status")?; return }
+            if op == 9 {
+                let pong = frame(payload,entropy(4)?.view_of(),10)?
+                std.sys.Net.send(fd,pong.view_of())?
+            }
+            if op == 1 {
+                let text = std.text.from_utf8_slice(payload)?
+                if native {
+                    let raw = std.json.Cursor.new(text).raw()?
+                    emit(std.text.from_utf8_slice(raw)?)?
+                    return
+                }
+                emit("{\"frame\":${std.json.encode(text)}}")?
+            }
+            i = pos+n
+        }
+        if i > 0 {
+            let tail = std.bytes.Bytes.new()
+            tail.push_bytes(b[i..b.len()])
+            data = move tail
+        }
+        if !receive(fd,mut data,until)? { break }
+    }
+    require(!native,"No Creality status within the receive window")?
+}
+
+fn stream(o: Options, d: Device, ep: Endpoint, req: Request) needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
+    let cmd = o.words[0]
+    let native = cmd == "native"
+    let ws = ep.scheme == "ws"
+    let timeout = number(o,"--timeout",if native { 6.0 } else { 1.0 })?
+    let interval = if cmd == "listen" || cmd == "watch" { integer(o.words.get_cloned(1) ?? "5",86400)?.to_f64() } else { timeout }
+    let window = (interval*1000000000.0).to_u64()
+    let fd = dial(ep.server)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    if req.method == "BINARY" {
+        let bytes = std.sys.Fs.read(req.body)?
+        std.sys.Net.send(fd,bytes.view_of())?
+        std.sys.Net.shutdown_write(fd)?
+        emit("{\"sentBytes\":${bytes.len()}}")?
+        return
+    }
+    let data = std.bytes.Bytes.new()
+    if ws { data = handshake(fd,ep)? }
+    else { std.sys.Net.set_nonblocking(fd,true)? }
+    if cmd == "shell" {
+        require(o.yes,"Use shell --yes to write commands")?
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 {
+            let batch = input.to_str()?
+            let lines = batch.split("\n")
+            input.clear()
+            let i: u64 = 0
+            while i+1 < lines.len() {
+                let text = lines[i].trim()
+                if text == ".exit" { return }
+                if !text.is_empty() {
+                    send_text(fd,ws,checked_plan(d.profile,"send",text)?.body)?
+                    read_frames(fd,mut data,ws,false,std.sys.Clock.now()+window)?
+                }
+                i += 1
+            }
+            input.push_str(lines[i])
+        }
+        return
+    }
+    while true {
+        if req.method == "WRITE" {
+            send_text(fd,ws,req.body)?
+            emit("{\"sent\":${std.json.encode(req.body)}}")?
+        }
+        read_frames(fd,mut data,ws,native,std.sys.Clock.now()+window)?
+        if cmd != "watch" { break }
+    }
+}
+
+test "RFC 6455 handshake and masking" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let b = frame("Hi",[1u8,2u8,3u8,4u8],1)?
+    assert b.len() == 8
+    assert b.view_of()[6] == 73u8
+    assert header_end("a\r\n\r\nb") == 5
+}
