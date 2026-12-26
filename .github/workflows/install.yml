@@ -1,0 +1,57 @@
+name: Verify published installers
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify Windows installation and isolated profiles
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:DSL_BIN_DIR = "$env:RUNNER_TEMP/dsl test"
+          $env:DSL_HOME = "$env:RUNNER_TEMP/profiles"
+          ./install.ps1
+          $dsl = "$env:DSL_BIN_DIR/dsl.exe"
+          & $dsl add test grbl COM7
+          if ($LASTEXITCODE) { throw 'profile write failed' }
+          if ((& $dsl --device test pause --dry-run | ConvertFrom-Json).request.body -ne '!') { throw 'bad plan' }
+          if ((& $dsl --version | ConvertFrom-Json).engine -ne 'Blood native') { throw 'bad engine' }
+      - name: Verify Unix installation and isolated profiles
+        if: runner.os != 'Windows'
+        run: |
+          export DSL_BIN_DIR="$RUNNER_TEMP/dsl test"
+          export DSL_HOME="$RUNNER_TEMP/profiles"
+          sh install.sh
+          dsl="$DSL_BIN_DIR/dsl"
+          "$dsl" add test grbl /dev/ttyUSB0
+          "$dsl" --device test pause --dry-run | grep '"body":"!"'
+          "$dsl" --version | grep 'Blood native'
+          printf 'G1 X10 F600\n' > "$RUNNER_TEMP/test.gcode"
+          "$dsl" simulate "$RUNNER_TEMP/test.gcode" | grep '"moves":1'
+      - name: Verify Intel Mac binary if Rosetta is available
+        if: runner.os == 'macOS'
+        run: |
+          if ! arch -x86_64 /usr/bin/true; then
+            echo "::warning::Rosetta unavailable, skipping Intel runtime test"
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/intel"
+          mkdir "$dir"
+          cd "$dir"
+          base="https://github.com/Students-of-Local/dunstan-link/releases/download/v0.2.0"
+          curl -fsSL "$base/dsl-macos-x64.tar.gz" -o dsl-macos-x64.tar.gz
+          curl -fsSL "$base/SHA256SUMS" | grep '  dsl-macos-x64.tar.gz$' | shasum -a 256 -c -
+          tar xzf dsl-macos-x64.tar.gz dsl
+          ./dsl --version | grep 'Blood native'
+          ./dsl plan marlin status | grep M105
