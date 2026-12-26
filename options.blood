@@ -1,0 +1,140 @@
+namespace dsl
+
+@derive(std.Json)
+pub struct Device {
+    name: str,
+    profile: str,
+    address: str,
+    baud: u64 = 115200,
+}
+
+@derive(std.Json)
+pub struct Registry {
+    devices: Vec<Device>,
+    active: str = "",
+}
+
+pub struct Options {
+    words: Vec<str>,
+    values: Map<str,str>,
+    yes: bool = false,
+    preview: bool = false,
+    json: bool = false,
+}
+fn options(a: Vec<str>) -> Options fails { Problem } {
+    let o = Options { words: Vec.new(), values: Map.new() }
+    let i: u64 = 0
+    while i < a.len() {
+        let k = a[i]
+        i += 1
+        if k == "--yes" { o.yes = true }
+        else if k == "--dry-run" { o.preview = true }
+        else if k == "--json" { o.json = true }
+        else if k == "--help" || k == "-h" { o.words.push("help") }
+        else if k == "--version" { o.words.push("version") }
+        else if k.starts_with("--") {
+            let allowed: Vec<str> = ["--address","--profile","--device","--baud","--format","--timeout","--speed","--accel","--flow","--filament","--density","--width","--depth","--height","--factor"]
+            require(allowed.contains(k), "Unknown option $k")?
+            require(i < a.len() && !o.values.contains(k), "Missing or duplicate $k")?
+            o.values.insert(k.clone(),a[i].clone())
+            i += 1
+        } else { o.words.push(k.clone()) }
+    }
+    require(!o.preview || !o.yes, "Choose --dry-run or --yes")?
+    o
+}
+fn integer(s: str, high: u64) -> u64 fails { Problem } {
+    let n = (try std.num.parse_u64(s)).ok() ?? 0
+    require(n > 0 && n <= high, "Expected integer between 1 and $high")?
+    n
+}
+fn number(o: Options, key: str, fallback: f64) -> f64 fails { Problem } {
+    let .Some(s) = o.values.lookup(key) else { return fallback }
+    let n = (try std.num.parse_f64(s)).ok() ?? 0.0
+    require(n > 0.0 && n <= 1000000.0, "Invalid value for $key")?
+    n
+}
+fn config_dir() -> str needs { std.sys.Env } fails { Problem } {
+    if std.sys.Env.var("DSL_HOME") is .Some(d) { return d }
+    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? "")
+    require(!home.is_empty(), "Set DSL_HOME to your config directory")?
+    std.path.join(home,".config/dunstan-link")
+}
+fn registry(dir: str) -> Registry needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(dir,"machines.json")
+    if !std.sys.Fs.exists(path)? { return Registry { devices: Vec.new() } }
+    std.json.decode<Registry>(std.sys.Fs.read_text(path)?)?
+}
+fn valid(d: Device) fails { Problem } {
+    let s = d.address
+    require(!d.name.is_empty() && !s.is_empty() && !s.contains("@") && !s.contains("#") && !s.contains("?"), "Invalid profile name or address")?
+    for c in s.chars() { require(c > 32 && c != 127, "Invalid endpoint")? }
+    let ok = match d.profile {
+        "moonraker" => s.starts_with("http://") || s.starts_with("https://"),
+        "octoprint" => s.starts_with("http://") || s.starts_with("https://"),
+        "ipp" => s.starts_with("ipp://") || s.starts_with("ipps://"),
+        "jetdirect" => s.starts_with("tcp://"),
+        "websocket" => s.starts_with("ws://") || s.starts_with("wss://"),
+        "grbl" => text_endpoint(s),
+        "marlin" => text_endpoint(s),
+        "raw" => text_endpoint(s),
+        _ => false,
+    }
+    require(ok,"Unknown profile or incompatible endpoint")?
+}
+fn text_endpoint(s: str) -> bool {
+    s.starts_with("COM") || s.starts_with("/dev/") || s.starts_with("tcp://")
+}
+fn edit(o: Options, dir: str, mut reg: Registry) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let cmd = o.words[0]
+    let name = o.words.get_cloned(1) ?? ""
+    let keep: Vec<Device> = Vec.new()
+    let found = false
+    for d in reg.devices {
+        if d.name == name {
+            found = true
+            if cmd == "remove" { continue }
+        }
+        keep.push(Device {name:d.name.clone(),profile:d.profile.clone(),address:d.address.clone(),baud:d.baud})
+    }
+    require(!o.preview, "Profile changes do not accept --dry-run")?
+    if cmd == "add" {
+        require(!found && (o.words.len() == 4 || o.words.len() == 5), "Expected a new name, profile, address and optional baud rate")?
+        let d = Device {name:name.clone(),profile:o.words[2].clone(),address:o.words[3].clone(),baud:integer(o.words.get_cloned(4) ?? "115200",4000000)?}
+        valid(d)?
+        keep.push(d)
+        if reg.active.is_empty() { reg.active = name.clone() }
+    } else {
+        require(found && o.words.len() == 2, "Expected a saved device name")?
+        if cmd == "use" { reg.active = name.clone() }
+        else {
+            require(o.yes,"Removing a saved device requires --yes")?
+            if reg.active == name { reg.active = "" }
+        }
+    }
+    reg.devices = move keep
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(std.path.join(dir,"machines.json"),std.json.encode(reg))?
+}
+fn select_device(o: Options, reg: Registry) -> Device fails { Problem } {
+    if o.values.contains("--address") || o.values.contains("--profile") {
+        require(!o.values.contains("--device"),"Choose a saved device or a direct endpoint")?
+        let d = Device {name:"direct",profile:o.values.lookup("--profile") ?? "",address:o.values.lookup("--address") ?? "",baud:integer(o.values.lookup("--baud") ?? "115200",4000000)?}
+        valid(d)?
+        return d
+    }
+    let name = o.values.lookup("--device") ?? reg.active.clone()
+    for d in reg.devices {
+        if d.name == name {
+            valid(d)?
+            return Device {name:d.name.clone(),profile:d.profile.clone(),address:d.address.clone(),baud:d.baud}
+        }
+    }
+    fail Problem {message:"Choose a saved device or use --profile and --address"}
+}
+test "conflicting and unknown flags fail" {
+    assert (try options(["home","--dry-run","--yes"])).is_err()
+    assert (try options(["--unrecognized"])).is_err()
+    assert (try options(["--device"])).is_err()
+}
+

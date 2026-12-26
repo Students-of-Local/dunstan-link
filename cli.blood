@@ -1,0 +1,108 @@
+namespace dsl
+
+fn emit(value: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$value\n")?
+}
+fn checked_plan(profile: str, op: str, value: str) -> Request fails { Problem } {
+    require(!value.contains("\r") && !value.contains("\n"),"One line per command")?
+    let req = plan(profile,op,value)
+    require(req.method != "ERROR",req.body)?
+    if op == "delete" || op == "info" || op == "download" {
+        require(!value.contains("\\"),"Expected relative printer path")?
+        let path = ""
+        for part in value.split("/") {
+            require(!part.is_empty() && part != "." && part != "..","Invalid path component")?
+            if !path.is_empty() { path.push("/") }
+            std.url.encode_component(mut path,part)
+        }
+        req.path.push(path)
+    }
+    req
+}
+fn arity(o: Options, d: Device) fails { Problem } {
+    let op = o.words[0]
+    let n = o.words.len()
+    if op == "listen" || op == "watch" || op == "wait" { require(n <= 2,"Expected optional interval")?; return }
+    let with_arg: Vec<str> = ["start","enqueue","send","delete","info","upload","nozzle","bed","fan","speed","print"]
+    let size: u64 = if op == "download" { 3 } else if with_arg.contains(op) || (op == "cancel" && d.profile == "ipp") { 2 } else { 1 }
+    require(n == size,"Unexpected argument count for $op")?
+}
+
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
+    let o = options(std.os.args())?
+    let cmd = o.words.get_cloned(0) ?? "help"
+    let v = o.words.get_cloned(1) ?? ""
+    if cmd == "help" {
+        if o.json { emit("{\"help\":${std.json.encode(usage())}}")? }
+        else { std.sys.Stdio.write_out(usage())? }
+        return
+    }
+    if cmd == "version" { emit("{\"version\":\"0.2.0\",\"engine\":\"Blood native\"}")?; return }
+    if cmd == "plan" {
+        require(o.words.len() == 3 || o.words.len() == 4,"Expected profile, operation and optional value")?
+        emit(std.json.encode(checked_plan(v,o.words[2],o.words.get_cloned(3) ?? "")?))?
+        return
+    }
+    if cmd == "simulate" || cmd == "optimize" {
+        require(o.words.len() == 2,"Expected a G-code file")?
+        let src = std.sys.Fs.read_regular_bounded(v,268435456)?
+        require(std.bytes.find_byte(src.view_of(),0,src.len(),0u8) == src.len(),"Binary G-code is not supported")?
+        emit(analyze(o,src.view_of())?)?
+        return
+    }
+    let dir = config_dir()?
+    let reg = registry(dir)?
+    if cmd == "list" { emit(std.json.encode(reg))?; return }
+    if cmd == "add" || cmd == "use" || cmd == "remove" {
+        edit(o,dir,mut reg)?
+        emit(std.json.encode(reg))?
+        return
+    }
+    let d = select_device(o,reg)?
+    arity(o,d)?
+    let repeat = cmd == "watch" || cmd == "wait"
+    if cmd == "wait" { require(d.profile == "moonraker","wait needs Moonraker")? }
+    let op = if repeat { "status" } else { cmd.clone() }
+    let req = checked_plan(d.profile,op,v)?
+    if o.preview {
+        emit("{\"device\":${std.json.encode(d.name)},\"address\":${std.json.encode(d.address)},\"request\":${std.json.encode(req)}}")?
+        return
+    }
+    require(!req.confirm || o.yes,"No command sent. Preview with --dry-run or execute with --yes")?
+    let delay = if repeat && !v.is_empty() { integer(v,86400)? } else { 3u64 }
+    let endpoint = endpoint_of(d.address)?
+    while true {
+        let res = http(endpoint,op,req,v,o.words.get_cloned(2) ?? "",d.profile)?
+        if cmd == "wait" {
+            let state = std.json.Cursor.new(res).field("status")?.field("print_stats")?.field("state")?.as_str()?
+            if state != "printing" && state != "paused" { emit(res)?; return }
+        } else { emit(res)? }
+        if !repeat { return }
+        std.time.sleep(std.time.seconds(delay.to_i64()))
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc } {
+        let msg = try {
+            run()?
+            ""
+        } catch {
+            Problem { message } => message,
+            std.sys.IoError { kind, path } => "I/O failure at $path (${std.text.show(kind)})",
+            std.Malformed { .. } => "Malformed input",
+
+            _ => "Invalid JSON or DNS resolution failed",
+        }
+        if !msg.is_empty() {
+            std.sys.Stdio.eprintln("{\"error\":${std.json.encode(msg)}}")
+            std.os.exit(1)
+        }
+    }
+}
+test "safe printer paths" {
+    assert checked_plan("moonraker","info","dir/a b.gcode")?.path.ends_with("dir/a%20b.gcode")
+    assert (try checked_plan("moonraker","delete","../unsafe")).is_err()
+    assert (try checked_plan("grbl","send","?\n!")).is_err()
+}
+

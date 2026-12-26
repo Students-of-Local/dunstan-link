@@ -1,0 +1,106 @@
+namespace dsl
+
+pub struct Problem { message: str }
+fn require(ok: bool, msg: str) fails { Problem } {
+    if !ok { fail Problem { message: msg.clone() } }
+}
+
+fn dial(server: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError } {
+    let parts = server.split(":")
+    let addr = (try std.sys.SocketAddr.parse(server)).ok()
+    if addr is .Some(ip) { return std.sys.Net.connect(ip, .Some(std.os.Timespec { sec: 6, nsec: 0 }))? }
+    require(parts.len() == 2, "Expected host:port")?
+    let ips = std.sys.Dns.resolve(parts[0])?
+    require(!ips.is_empty(), "No address for host")?
+    let port = parts[1]
+    let ip = ips[0]
+    let dest = std.sys.SocketAddr.parse("$ip:$port")?
+    std.sys.Net.connect(dest, .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
+}
+
+fn exchange(fd: std.os.Fd, head: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Problem } {
+    std.sys.Net.send(fd, head)?
+    if body.len() > 0 { std.sys.Net.send(fd, body)? }
+    let data = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut data, 65536)? > 0 {
+        require(data.len() < 268435456, "Reply too large")?
+    }
+    data
+}
+
+fn request(server: str, method: str, path: str, content: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Dns, std.sys.Env } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError } {
+    let key = std.sys.Env.var("DSL_API_KEY") ?? ""
+    require(!key.contains("\r") && !key.contains("\n") && !server.contains("\r") && !server.contains("\n"), "Invalid header")?
+    let h = "$method $path HTTP/1.0\r\nHost: $server\r\nConnection: close\r\n"
+    if !key.is_empty() { h.push("X-Api-Key: $key\r\n") }
+    h.push("Content-Type: $content\r\nContent-Length: ${body.len()}\r\n\r\n")
+    let fd = dial(server)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let response = exchange(fd, h, body)?
+    let buf = response.view_of()
+    let i: u64 = 0
+    while i + 3 < buf.len() && !(buf[i] == 13 && buf[i+1] == 10 && buf[i+2] == 13 && buf[i+3] == 10) { i += 1 }
+    require(i + 3 < buf.len(), "Incomplete HTTP response")?
+    let headers = std.text.from_utf8_slice(buf[0..i])?.lines()
+    require(!headers.is_empty() && headers[0].contains(" 2"), "HTTP failure: ${headers[0]}")?
+    let result = std.bytes.Bytes.new()
+    result.push_bytes(buf[i+4..buf.len()])
+    result
+}
+
+fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
+    let server = endpoint.server
+    let data = std.bytes.Bytes.new()
+    let mime = "application/json"
+    if cmd == "upload" {
+        let names = v.replace("\\","/").split("/")
+        let name = names[names.len()-1]
+        require(name.ends_with(".gcode") && !name.contains("\"") && !name.contains("\r") && !name.contains("\n"), "Use a sliced .gcode file")?
+        let list = plan(profile,"files","")
+        let listing = request(server, "GET", "${endpoint.prefix}${list.path}", mime, "")?.to_str()?
+        require(!listing.contains(std.json.encode(name)), "A file with this name already exists")?
+        let file = std.sys.Fs.read(v)?
+        require(!file.is_empty(), "Empty G-code")?
+        let boundary = "----DunstanLinkData5hTn4w8kY"
+        mime = "multipart/form-data; boundary=$boundary"
+        data.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        data.push_bytes(file.view_of())
+        data.push_str("\r\n--$boundary--\r\n")
+    } else { data.push_str(r.body) }
+    let response = request(server, r.method, "${endpoint.prefix}${r.path}", mime, data.view_of())?
+    if cmd == "download" {
+        let target = std.sys.Fs.open(dest,.CreateNew)?
+        defer { std.sys.Fs.close_quiet(move target) }
+        std.sys.Fs.write_all(target,response.view_of())?
+        return "{\"saved\":${std.json.encode(dest)}}"
+    }
+    if response.is_empty() { return "{\"ok\":true}" }
+    let raw = response.to_str()?
+    let cursor = std.json.Cursor.new(raw)
+    if cursor.get_field("result")? is .Some(result) { return std.text.from_utf8_slice(result.raw()?)? }
+    raw
+}
+
+
+
+pub struct Endpoint { scheme: str, server: str, prefix: str }
+fn endpoint_of(s: str) -> Endpoint fails { Problem } {
+    let parts = s.split("://")
+    require(parts.len() == 2,"Expected a network URL")?
+    let scheme = parts[0]
+    require(scheme != "https" && scheme != "ipps" && scheme != "wss","TLS transport not enabled in this build")?
+    let path = parts[1].split("/")
+    let server = path[0].clone()
+    require(!server.is_empty(),"Missing host")?
+    if !server.contains(":") {
+        require(scheme != "tcp","Expected TCP port")?
+        server.push(if scheme == "ipp" { ":631" } else { ":80" })
+    }
+    let prefix = ""
+    let i: u64 = 1
+    while i < path.len() {
+        if !path[i].is_empty() { prefix.push("/${path[i]}") }
+        i += 1
+    }
+    Endpoint { scheme:scheme.clone(),server:move server,prefix:move prefix }
+}

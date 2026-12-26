@@ -1,0 +1,94 @@
+namespace dsl
+
+@derive(std.Json)
+pub struct Scenario { factor: f64, seconds: f64 }
+@derive(std.Json)
+pub struct Comparison {
+    sweep: Vec<Scenario>,
+    lowest_factor_within_2pct_of_best: f64,
+    factor: f64,
+    estimated_savings_s: f64,
+    theoretical_max_savings_s: f64,
+    model: str,
+}
+fn limits(o: Options) -> Limits fails { Problem } {
+    Limits {
+        speed:number(o,"--speed",200.0)?, accel:number(o,"--accel",3000.0)?,
+        flow:number(o,"--flow",12.0)?, filament:number(o,"--filament",1.75)?,
+        density:number(o,"--density",1.24)?, width:number(o,"--width",250.0)?,
+        depth:number(o,"--depth",250.0)?, height:number(o,"--height",250.0)?,
+        factor:number(o,"--factor",1.25)?,
+    }
+}
+fn analyze(o: Options, src: [u8]) -> str needs { std.sys.Clock } fails { Problem } {
+    let t = std.sys.Clock.now()
+    let cfg = limits(o)?
+    let r = simulate(src,cfg)
+    let warnings: Vec<str> = Vec.new()
+    if r.moves == 0 { warnings.push("No motion recognized") }
+    if r.bounds_violations > 0 { warnings.push("Out-of-envelope endpoints") }
+    if r.unsupported_arcs > 0 { warnings.push("Unsupported arcs approximated by chords") }
+    if r.ignored + r.malformed > 0 { warnings.push("Some commands or parameters were not modeled") }
+    let s = "{\"limits\":${std.json.encode(cfg)},\"report\":${std.json.encode(r)},\"warnings\":${std.json.encode(warnings)}"
+    if o.words[0] == "optimize" {
+        let factors: Vec<f64> = [0.5,0.75,1.0,1.1,1.25,1.5,2.0,3.0,4.0]
+        let sweep: Vec<Scenario> = Vec.new()
+        let best = r.stop_each_move_s
+        let original = cfg.factor
+        for f in factors {
+            cfg.factor = f
+            let seconds = simulate(src,cfg).scaled_stop_each_move_s
+            best = std.num.min(best,seconds)
+            sweep.push(Scenario { factor:f, seconds:seconds })
+        }
+        let knee = 4.0
+        for row in sweep {
+            if row.seconds <= best * 1.02 { knee = row.factor; break }
+        }
+        let comparison = Comparison {
+            sweep:move sweep, lowest_factor_within_2pct_of_best:knee,
+            factor:original, estimated_savings_s:r.stop_each_move_s - r.scaled_stop_each_move_s,
+            theoretical_max_savings_s:r.stop_each_move_s - r.fastest_stop_each_move_s,
+            model:"Independent moves at zero junction speed. Heating and dwell excluded. No G-code modified.",
+        }
+        s.push(",\"comparison\":${std.json.encode(comparison)}")
+    }
+    let elapsed = (std.sys.Clock.now() - t).to_f64() / 1000000.0
+    s.push(",\"analysis_ms\":$elapsed}")
+    s
+}
+
+fn test_limits() -> Limits {
+    Limits { speed:200.0, flow:12.0, accel:3000.0, filament:1.75, density:1.24, width:250.0, depth:250.0, height:250.0, factor:1.25 }
+}
+test "independent velocity and acceleration oracle over 250 segments" {
+    let cfg = test_limits()
+    let k: u64 = 1
+    while k <= 250 {
+        let v = k % 90 + 1
+        let d = k % 13 + 1
+        cfg.accel = (k * 3).to_f64()
+        let top = std.num.min(v.to_f64(), std.f64.sqrt(cfg.accel*d.to_f64()))
+        let cruise = d.to_f64() - top*top/cfg.accel
+        let r = simulate("G1 X$d F${v*60}",cfg)
+        assert std.f64.abs(r.stop_each_move_s - (2.0*top/cfg.accel+cruise/top)) < 0.000001
+        assert r.fastest_stop_each_move_s <= r.stop_each_move_s + 0.000001
+        k += 1
+    }
+}
+test "curves and helical travel" {
+    let cfg = test_limits()
+    assert std.f64.abs(simulate("G2 I1 J0 F600",cfg).distance_mm - 2.0*std.f64.PI) < 0.000001
+    let spiral = simulate("G3 X1 Y1 I0 J1 Z1 F600",cfg)
+    assert std.f64.abs(spiral.distance_mm - std.f64.sqrt(1.0+std.f64.PI*std.f64.PI/4.0)) < 0.000001
+    assert simulate("G2 X1 R2 F60",cfg).unsupported_arcs == 1
+}
+test "feed limits, extrusion recovery and units" {
+    let cfg = test_limits()
+    let r = simulate("G90\nG1 X3 Y4 F600\nG91\nG1X-3Y-4\nG20\nG1 X1",cfg)
+    assert std.f64.abs(r.distance_mm - 35.4) < 0.0001
+    let e = simulate("M83\nG1 X1 E1 F60\nG1 E-1\nG1 E1\nG1 X2 E1",cfg)
+    assert std.f64.abs(e.deposited_mm3 - std.f64.PI*1.75*1.75/2.0) < 0.000001
+    assert simulate("G1 X10 E100 F6000",cfg).flow_limited == 1
+    assert simulate("G1 X-1 F600\nG1 X300",cfg).bounds_violations == 2
+}

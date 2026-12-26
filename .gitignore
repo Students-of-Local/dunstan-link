@@ -5,3 +5,11 @@ node_modules/
 .env*
 machines.json
 *.tgz
+
+/dsl
+/dsl.exe
+/dist/
+*.stl
+*.3mf
+*.zip
+*.tar.gz

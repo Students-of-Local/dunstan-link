@@ -1,17 +1,87 @@
-name: offline tests
-on: [push, pull_request]
+name: native
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  test:
+  unix:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-24.04
+            host: linux-x86_64
+            target: linux-x64
+            sha: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - os: ubuntu-24.04-arm
+            host: linux-arm64
+            target: linux-arm64
+            sha: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+          - os: macos-15
+            host: macos-arm64
+            target: macos-arm64
+            sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Install pinned Blood compiler
+        run: |
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 3 -o compiler.tgz "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-${{ matrix.host }}.tar.gz"
+          echo "${{ matrix.sha }}  compiler.tgz" | shasum -a 256 -c -
+          tar xzf compiler.tgz
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Build and exercise native binary
+        run: |
+          blood check
+          blood test --engine vm
+          mkdir dist
+          blood build --release --target ${{ matrix.target }} -o dist/dsl
+          dist/dsl --version
+          dist/dsl plan grbl status | grep WRITE
+          printf 'G1 X10 F600\n' > "$RUNNER_TEMP/test.gcode"
+          dist/dsl simulate "$RUNNER_TEMP/test.gcode" | grep distance_mm
+          if dist/dsl --profile moonraker --address http://127.0.0.1:1 home; then exit 1; fi
+          tar czf dsl-${{ matrix.target }}.tar.gz -C dist dsl
+      - if: runner.os == 'macOS'
+        name: Cross-build Intel macOS
+        run: |
+          blood build --release --target macos-x64 -o dist/dsl
+          file dist/dsl | grep x86_64
+          tar czf dsl-macos-x64.tar.gz -C dist dsl
+      - uses: actions/upload-artifact@v4
         with:
-          node-version: 24
-      - run: npm ci --ignore-scripts
-      - run: npm test
+          name: ${{ matrix.target }}
+          path: dsl-*.tar.gz
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build x64 and ARM64 with Blood and LLVM-MinGW
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = $env:RUNNER_TEMP
+          curl.exe -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip -o "$base/blood.zip"
+          curl.exe -fsSL --retry 3 https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip -o "$base/llvm.zip"
+          if((Get-FileHash "$base/blood.zip").Hash -ne "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"){ throw "Blood checksum mismatch" }
+          if((Get-FileHash "$base/llvm.zip").Hash -ne "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797"){ throw "LLVM checksum mismatch" }
+          New-Item -ItemType Directory "$base/blood" | Out-Null
+          tar.exe -xf "$base/blood.zip" -C "$base/blood"
+          tar.exe -xf "$base/llvm.zip" -C "$base"
+          $env:Path = "$base/blood/bin;$base/llvm-mingw-20261215-ucrt-x86_64/bin;$env:Path"
+          foreach($arch in "x64","arm64"){
+            ./build.ps1 -Arch $arch
+            if($arch -eq "x64"){
+              ./dsl.exe --version
+              if((./dsl.exe plan grbl pause | ConvertFrom-Json).body -ne "!"){ throw "Smoke test failed" }
+            }
+            Compress-Archive -LiteralPath dsl.exe -DestinationPath "dsl-windows-$arch.zip"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dsl-windows-*.zip
