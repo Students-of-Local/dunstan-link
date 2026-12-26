@@ -32,7 +32,9 @@ jobs:
           curl -fsSL --retry 3 -o compiler.tgz "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-${{ matrix.host }}.tar.gz"
           echo "${{ matrix.sha }}  compiler.tgz" | shasum -a 256 -c -
           tar xzf compiler.tgz
-          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          compiler=$(find "$PWD" -type f -path "*/bin/blood" -print -quit)
+          test -x "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
       - name: Build and exercise native binary
         run: |
           blood check
@@ -85,3 +87,4 @@ jobs:
         with:
           name: windows
           path: dsl-windows-*.zip
+
