@@ -81,7 +81,7 @@ fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdi
     let endpoint = endpoint_of(d.address)?
     if cmd == "native" {
         require(endpoint.scheme == "http","Use an explicit wss:// profile for secure streams")?
-        require(d.profile == "moonraker","Expected Creality K2")?
+
         let host = endpoint.server.split(":")[0].clone()
         endpoint = endpoint_of("ws://$host:9999/")?
     }
@@ -91,6 +91,7 @@ fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdi
         return
     }
     if endpoint.scheme == "ipp" || endpoint.scheme == "ipps" {
+        require(!passive, "Use status or jobs on an IPP printer")?
         while true {
             emit(paper(o,d,endpoint,req)?)?
             if !repeat { return }
@@ -119,7 +120,8 @@ pub fn main() {
             std.sys.IoError { kind, path } => "I/O failure at $path (${std.text.show(kind)})",
             std.Malformed { .. } => "Malformed input",
 
-            _ => "Invalid JSON or DNS resolution failed",
+            std.json.Bad { .. } => "Invalid JSON response or configuration",
+            _ => "DNS resolution failed",
         }
         if !msg.is_empty() {
             std.sys.Stdio.eprintln("{\"error\":${std.json.encode(msg)}}")
@@ -132,8 +134,3 @@ test "safe printer paths" {
     assert (try checked_plan("moonraker","delete","../unsafe")).is_err()
     assert (try checked_plan("grbl","send","?\n!")).is_err()
 }
-
-
-
-
-

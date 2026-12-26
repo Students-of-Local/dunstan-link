@@ -155,8 +155,7 @@ fn usage() -> str {
     s.push("  dsl add NAME PROFILE ADDRESS [BAUD]\n")
     s.push("  dsl [--device NAME] status | native | watch [SECONDS] | wait [SECONDS]\n")
     s.push("  dsl --profile PROFILE --address ADDRESS [--baud RATE] COMMAND\n")
-    s.push("  dsl simulate FILE | optimize FILE [--speed 200 --accel 3000 --flow 12 --factor 1.25]\n")
-    s.push("  dsl listen [SECONDS] | shell | send TEXT\n")
+    s.push("  dsl listen [SECONDS] | shell --yes | send TEXT\n")
     s.push("  dsl files | history | queue | cfs | mesh | macros | objects | console | job\n")
     s.push("  dsl upload LOCAL | download REMOTE LOCAL | info REMOTE | delete REMOTE\n")
     s.push("  dsl start REMOTE | enqueue REMOTE | pause | resume | cancel | stop\n")
@@ -164,7 +163,7 @@ fn usage() -> str {
     s.push("  dsl jobs | print LOCAL [--format MIME] | cancel JOB_ID\n")
     s.push("  dsl plan PROFILE OPERATION [VALUE]\n\n")
     s.push("Profiles: moonraker, octoprint, grbl, marlin, raw, websocket, ipp, jetdirect.\n")
-    s.push("Options: --json, --dry-run, --yes. Machine writes require --yes.\n")
+    s.push("Options: --json, --dry-run, --yes, --timeout SECONDS. Machine writes require --yes.\n")
+    s.push("Example: dsl add bench moonraker http://printer.local:7125\n")
     s
 }
-

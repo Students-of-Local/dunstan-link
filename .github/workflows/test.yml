@@ -51,8 +51,17 @@ jobs:
       - if: runner.os == 'macOS'
         name: Cross-build Intel macOS
         run: |
-          blood build --release --target macos-x64 -o dist/dsl
+          # Mach-O x64 cannot represent the relative debug labels across IR shards.
+          # Combine modules with LLVM before asking Clang to emit the object.
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          llvm="$(brew --prefix llvm)/bin"
+          if [ ! -x "$llvm/llvm-link" ]; then brew install llvm; fi
+          blood build --release --target macos-x64 --emit ir -o "$RUNNER_TEMP/intel-ir"
+          "$llvm/llvm-link" "$RUNNER_TEMP"/intel-ir/*.ll -o "$RUNNER_TEMP/dsl.bc"
+          "$llvm/clang" -O2 -target x86_64-apple-macos15.0 -isysroot "$(xcrun --show-sdk-path)" "$RUNNER_TEMP/dsl.bc" -o dist/dsl
+          codesign --force --sign - dist/dsl
           file dist/dsl | grep x86_64
+          if arch -x86_64 /usr/bin/true; then dist/dsl --version; fi
           tar czf dsl-macos-x64.tar.gz notices -C dist dsl
       - uses: actions/upload-artifact@v4
         with:
@@ -90,6 +99,3 @@ jobs:
         with:
           name: windows
           path: dsl-windows-*.zip
-
-
-

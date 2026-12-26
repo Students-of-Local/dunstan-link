@@ -1,16 +1,22 @@
 # Dunstan Link · dsl
 
-Headless device control and offline G-code analysis for agents and terminal users. Blood compiles to the included WebAssembly module. It selects protocol commands, decides which actions require confirmation, and computes the motion model. A Node.js host supplies arguments, files, transports, IPP framing and JSON output. No desktop, local service, browser, account or Blood installation is required to run it.
+A headless CLI for machine control and offline G-code analysis. All application code is Blood. Each download contains one native executable that uses operating system APIs directly. No Node.js, daemon, cloud login, compiler or graphical session is required.
 
-## Install
+## Install v0.2.0
 
-Use Node.js 22.18 or newer with npm and Git. Node 24 is recommended.
+Windows PowerShell on x64 or ARM64
 
-    npm install -g github:Students-of-Local/dunstan-link
+    irm https://raw.githubusercontent.com/Students-of-Local/dunstan-link/v0.2.0/install.ps1 | iex
+
+Linux (glibc) or macOS 15+ on x64 or ARM64
+
+    curl -fsSL https://raw.githubusercontent.com/Students-of-Local/dunstan-link/v0.2.0/install.sh | sh
+
+The installer selects the CPU, checks the archive against the release SHA256SUMS and runs the executable before installation. Default location is ~/.local/bin. Set DSL_BIN_DIR to choose another folder. If that directory is outside your shell PATH, add it or use the full path. For manual installation, inspect [the release files](https://github.com/Students-of-Local/dunstan-link/releases/tag/v0.2.0).
+
+    dsl --version
     dsl --help
     dsl plan grbl status --json
-
-Alternatively, clone this repository, run npm ci, then use node dsl.mjs in place of dsl. For network and simulation use, the checkout can run directly without npm dependencies. Serial access uses the optional serialport package and the host OS driver. Windows COM ports and Unix /dev paths are supported. Some mobile and embedded systems lack a compatible runtime or driver.
 
 ## Connect
 
@@ -44,7 +50,7 @@ Use --yes to execute a reviewed machine write. Never blindly retry an action aft
 | ipp | ipp:// or ipps:// status, jobs, print and cancel JOB_ID. Requires a compatible printer accepting your MIME type and unauthenticated requests. |
 | jetdirect | tcp://printer.local:9100 print FILE sends printer-ready bytes unchanged. No file conversion. |
 
-For IPP, check document-format-supported before printing. PDF, JPEG, plain text and PWG raster are inferred by extension. Override with --format. For text transports, listen SECONDS receives data and shell --yes writes each input line until .exit. These are diagnostic tools, not acknowledgement-aware CNC program streamers. --timeout sets the receive window in seconds after a single stream write. Serial defaults to 115200 baud. Use only trusted endpoints. DSL_API_KEY supplies X-Api-Key to HTTP profiles. Settings live under ~/.config/dunstan-link or DSL_HOME. Avoid credentials in addresses. dsl remove NAME --yes removes only a local profile.
+For IPP, check document-format-supported before printing. PDF, JPEG, plain text and PWG raster are inferred by extension. Override with --format. For text transports, listen SECONDS receives data and shell --yes writes each input line until .exit. These diagnostic tools lack acknowledgement-aware CNC program streaming. --timeout sets the receive window in seconds after a single stream write. Serial defaults to 115200 baud. Use only trusted endpoints. DSL_API_KEY supplies X-Api-Key to HTTP profiles. Settings live under ~/.config/dunstan-link or DSL_HOME. Avoid credentials in addresses. dsl remove NAME --yes removes only a local profile.
 
 ## Agents
 
@@ -59,18 +65,24 @@ Use --json for one compact JSON value per response or one per event when streami
     dsl simulate part.gcode --width 250 --depth 250 --height 250 --json
     dsl optimize part.gcode --speed 200 --accel 3000 --flow 12 --factor 1.25 --json
 
-All these settings are illustrative defaults. Supply measured machine limits. Speed is mm/s, acceleration mm/s², volumetric flow mm³/s, build envelope mm from zero, filament diameter 1.75 mm and density 1.24 g/cm³. The estimate uses a single material. Input is uncompressed text G-code up to 64 MiB.
+All these settings are illustrative defaults. Supply measured machine limits. Speed is mm/s, acceleration mm/s², volumetric flow mm³/s, build envelope mm from zero, filament diameter 1.75 mm and density 1.24 g/cm³. The estimate uses a single material. Input is uncompressed text G-code up to 256 MiB.
 
 The Blood engine integrates G0/G1 and XY-plane G2/G3 I/J moves, helical Z travel, G20/G21, G90/G91, M82/M83, G92, retraction recovery and simple Klipper SET_VELOCITY_LIMIT ACCEL settings. The initial position is zero. XYZ and extrusion modes are independent. Unsupported arcs use a chord. The bounds check examines endpoints only. Ignored commands, malformed lines and unsupported arcs are counted. Heating, dwell, purge macros, offsets, homing, extrusion-only timing, firmware lookahead, jerk and machine geometry are not simulated.
 
-motion_floor_s assumes continuous travel at each capped segment speed. stop_each_move_s uses triangular or trapezoidal ramps with zero speed at junctions. These are motion scenarios, not guaranteed bounds on a whole print. optimize evaluates nine feed factors under the same limits, then reports the lowest tested factor within 2% of the fastest modeled time. This is an offline comparison, never a machine setting recommendation. It neither rewrites G-code nor transmits it.
+motion_floor_s assumes continuous travel at each capped segment speed. stop_each_move_s uses triangular or trapezoidal ramps with zero speed at junctions. Actual print duration can fall outside both estimates. optimize evaluates nine feed factors under the same limits, then reports the lowest tested factor within 2% of the fastest modeled time. This is an offline comparison, never a machine setting recommendation. It neither rewrites G-code nor transmits it.
 
 ## Verify or rebuild
 
-    npm ci
-    npm test
-    npm run build
+Use [Blood v0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and Clang. From the repository root run
 
-The test suite runs offline against in-memory fixtures, temporary profiles and loopback HTTP, IPP and TCP devices. It includes 250 independently computed motion cases. Rebuilding requires Blood 0.0.23, Clang with wasm32 support and wasm-ld. Set BLOOD_CC and BLOOD_WASM_LD to those executables as needed. The shipped module was built using WASI SDK 35. npm run build runs Blood checks and VM tests before compiling. Run npm test again after rebuilding.
+    blood pkg fetch
+    blood check
+    blood test --engine vm
 
-Hardware verification covers read-only Creality K2 queries and file transfer. Other controllers require local validation before use. No cloud printing, proprietary USB protocols or general-purpose slicing are included.
+On Linux or Apple Silicon use `blood build --release -o dsl`. On Windows put LLVM-MinGW on PATH and run `.\build.ps1 -Arch x64` or `.\build.ps1 -Arch arm64`. The [build workflow](.github/workflows/test.yml) contains the exact compiler checksums, Intel Mac linking steps and native smoke tests. The Blood tests include 250 analytical motion cases.
+
+## Compatibility
+
+The Creality K2 was tested over LAN with status, CFS queries, G-code transfer and print start. On an HTTP Moonraker profile, `dsl native` reads Creality WebSocket telemetry on port 9999. Other firmware, serial drivers, paper formats and authentication policies vary. Validate the profile on your machine before sending jobs. Cloud printing, proprietary USB protocols and general-purpose slicing are outside this release.
+
+Keep plaintext transports on trusted networks. Encrypted connections use the experimental [Blood TLS package](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/tls) and require TLS 1.3 compatibility. See [third-party notices](notices/THIRD-PARTY-NOTICES.md).

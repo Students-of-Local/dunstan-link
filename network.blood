@@ -13,8 +13,11 @@ fn dial(server: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Pro
     let ips = std.sys.Dns.resolve(parts[0])?
     require(!ips.is_empty(), "No address for host")?
     let port = parts[1]
-    let ip = ips[0]
-    let dest = std.sys.SocketAddr.parse("$ip:$port")?
+    let ip = ips[0].clone()
+    for candidate in ips {
+        if !candidate.contains(":") { ip = candidate.clone(); break }
+    }
+    let dest = std.sys.SocketAddr.parse_ip(ip,integer(port,65535)?.to_u16())?
     std.sys.Net.connect(dest, .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
 }
 
@@ -62,7 +65,6 @@ fn request(endpoint: Endpoint, method: str, path: str, content: str, body: [u8])
 }
 
 fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
-    let server = endpoint.server
     let data = std.bytes.Bytes.new()
     let mime = "application/json"
     if cmd == "upload" {
@@ -90,6 +92,9 @@ fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: st
     if response.is_empty() { return "{\"ok\":true}" }
     let raw = response.to_str()?
     let cursor = std.json.Cursor.new(raw)
+    if cursor.get_field("error")? is .Some(error) {
+        fail Problem {message:std.text.from_utf8_slice(error.raw()?)?}
+    }
     if cursor.get_field("result")? is .Some(result) { return std.text.from_utf8_slice(result.raw()?)? }
     raw
 }
@@ -117,5 +122,3 @@ fn endpoint_of(s: str) -> Endpoint fails { Problem } {
     }
     Endpoint { scheme:scheme.clone(),server:move server,prefix:move prefix }
 }
-
-
