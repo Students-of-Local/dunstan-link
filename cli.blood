@@ -28,7 +28,7 @@ fn arity(o: Options, d: Device) fails { Problem } {
     require(n == size,"Unexpected argument count for $op")?
 }
 
-fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, WinPort, UnixPort } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, WinPort, UnixPort } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
     let o = options(std.os.args())?
     let cmd = o.words.get_cloned(0) ?? "help"
     let v = o.words.get_cloned(1) ?? ""
@@ -80,23 +80,24 @@ fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdi
     }
     let endpoint = endpoint_of(d.address)?
     if cmd == "native" {
+        require(endpoint.scheme == "http","Use an explicit wss:// profile for secure streams")?
         require(d.profile == "moonraker","Expected Creality K2")?
         let host = endpoint.server.split(":")[0].clone()
         endpoint = endpoint_of("ws://$host:9999/")?
     }
-    if endpoint.scheme == "ws" || endpoint.scheme == "tcp" {
+    if endpoint.scheme == "ws" || endpoint.scheme == "wss" || endpoint.scheme == "tcp" {
         require(d.profile != "jetdirect" || cmd == "print","Choose a text stream")?
         stream(o,d,endpoint,req)?
         return
     }
-    if endpoint.scheme == "ipp" {
+    if endpoint.scheme == "ipp" || endpoint.scheme == "ipps" {
         while true {
             emit(paper(o,d,endpoint,req)?)?
             if !repeat { return }
             std.time.sleep(std.time.seconds(delay.to_i64()))
         }
     }
-    require(!passive && endpoint.scheme == "http","Unsupported transport")?
+    require(!passive && (endpoint.scheme == "http" || endpoint.scheme == "https"),"Unsupported transport")?
     while true {
         let res = http(endpoint,op,req,v,o.words.get_cloned(2) ?? "",d.profile)?
         if cmd == "wait" {
@@ -131,6 +132,7 @@ test "safe printer paths" {
     assert (try checked_plan("moonraker","delete","../unsafe")).is_err()
     assert (try checked_plan("grbl","send","?\n!")).is_err()
 }
+
 
 
 

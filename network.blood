@@ -18,28 +18,29 @@ fn dial(server: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Pro
     std.sys.Net.connect(dest, .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
 }
 
-fn exchange(fd: std.os.Fd, head: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    std.sys.Net.send(fd, head)?
-    if body.len() > 0 { std.sys.Net.send(fd, body)? }
+fn exchange(mut fd: Channel, head: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    transmit(mut fd, head)?
+    if body.len() > 0 { transmit(mut fd, body)? }
     let data = std.bytes.Bytes.new()
-    std.sys.Net.set_nonblocking(fd,true)?
+
     let deadline = std.sys.Clock.now()+90000000000u64
-    while receive(fd,mut data,deadline)? {
+    while read_channel(mut fd,mut data,deadline)? {
         require(data.len() < 268435456, "Reply too large")?
     }
     require(std.sys.Clock.now() < deadline,"Response timeout. Verify device state before retrying.")?
     data
 }
 
-fn request(server: str, method: str, path: str, content: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Env } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError } {
+fn request(endpoint: Endpoint, method: str, path: str, content: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError } {
+    let server = endpoint.server
     let key = if content == "application/ipp" { "" } else { std.sys.Env.var("DSL_API_KEY") ?? "" }
     require(!key.contains("\r") && !key.contains("\n") && !server.contains("\r") && !server.contains("\n"), "Invalid header")?
     let h = "$method $path HTTP/1.0\r\nHost: $server\r\nConnection: close\r\n"
     if !key.is_empty() { h.push("X-Api-Key: $key\r\n") }
     h.push("Content-Type: $content\r\nContent-Length: ${body.len()}\r\n\r\n")
-    let fd = dial(server)?
-    defer { std.sys.Net.close_quiet(move fd) }
-    let response = exchange(fd, h, body)?
+    let fd = open_channel(endpoint)?
+    defer { shut(move fd) }
+    let response = exchange(mut fd, h, body)?
     let buf = response.view_of()
     let i: u64 = 0
     while i + 3 < buf.len() && !(buf[i] == 13 && buf[i+1] == 10 && buf[i+2] == 13 && buf[i+3] == 10) { i += 1 }
@@ -60,7 +61,7 @@ fn request(server: str, method: str, path: str, content: str, body: [u8]) -> std
     result
 }
 
-fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
+fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
     let server = endpoint.server
     let data = std.bytes.Bytes.new()
     let mime = "application/json"
@@ -69,7 +70,7 @@ fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: st
         let name = names[names.len()-1]
         require(name.ends_with(".gcode") && !name.contains("\"") && !name.contains("\r") && !name.contains("\n"), "Use a sliced .gcode file")?
         let list = plan(profile,"files","")
-        let listing = request(server, "GET", "${endpoint.prefix}${list.path}", mime, "")?.to_str()?
+        let listing = request(endpoint, "GET", "${endpoint.prefix}${list.path}", mime, "")?.to_str()?
         require(!listing.contains(std.json.encode(name)), "A file with this name already exists")?
         let file = std.sys.Fs.read(v)?
         require(!file.is_empty(), "Empty G-code")?
@@ -79,7 +80,7 @@ fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: st
         data.push_bytes(file.view_of())
         data.push_str("\r\n--$boundary--\r\n")
     } else { data.push_str(r.body) }
-    let response = request(server, r.method, "${endpoint.prefix}${r.path}", mime, data.view_of())?
+    let response = request(endpoint, r.method, "${endpoint.prefix}${r.path}", mime, data.view_of())?
     if cmd == "download" {
         let target = std.sys.Fs.open(dest,.CreateNew)?
         defer { std.sys.Fs.close_quiet(move target) }
@@ -100,13 +101,13 @@ fn endpoint_of(s: str) -> Endpoint fails { Problem } {
     let parts = s.split("://")
     require(parts.len() == 2,"Expected a network URL")?
     let scheme = parts[0]
-    require(scheme != "https" && scheme != "ipps" && scheme != "wss","TLS transport not enabled in this build")?
+
     let path = parts[1].split("/")
     let server = path[0].clone()
     require(!server.is_empty(),"Missing host")?
     if !server.contains(":") {
         require(scheme != "tcp","Expected TCP port")?
-        server.push(if scheme == "ipp" { ":631" } else { ":80" })
+        server.push(if scheme == "ipp" || scheme == "ipps" { ":631" } else if encrypted(scheme) { ":443" } else { ":80" })
     }
     let prefix = ""
     let i: u64 = 1
@@ -116,4 +117,5 @@ fn endpoint_of(s: str) -> Endpoint fails { Problem } {
     }
     Endpoint { scheme:scheme.clone(),server:move server,prefix:move prefix }
 }
+
 

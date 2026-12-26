@@ -2,7 +2,10 @@ Package {
     name: "dsl"
     version: "0.2.0"
     ffi: .Some { value: Ffi { symbols: ["QueryDosDeviceA","CreateFileA","GetCommState","BuildCommDCBA","SetCommState","SetCommTimeouts","ReadFile","WriteFile","CloseHandle","open","tcgetattr","cfmakeraw","cfsetspeed","tcsetattr","read","write","close"] } }
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }, Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }]
     entry: "dsl.main"
 }
+
+
 
 

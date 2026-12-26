@@ -16,7 +16,7 @@ jobs:
             host: linux-arm64
             target: linux-arm64
             sha: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
-          - os: macos-15
+          - os: macos-latest
             host: macos-arm64
             target: macos-arm64
             sha: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install pinned Blood compiler
         run: |
           mkdir "$RUNNER_TEMP/blood"
@@ -37,6 +37,7 @@ jobs:
           dirname "$compiler" >> "$GITHUB_PATH"
       - name: Build and exercise native binary
         run: |
+          blood pkg fetch
           blood check
           blood test --engine vm
           mkdir dist
@@ -46,13 +47,13 @@ jobs:
           printf 'G1 X10 F600\n' > "$RUNNER_TEMP/test.gcode"
           dist/dsl simulate "$RUNNER_TEMP/test.gcode" | grep distance_mm
           if dist/dsl --profile moonraker --address http://127.0.0.1:1 home; then exit 1; fi
-          tar czf dsl-${{ matrix.target }}.tar.gz -C dist dsl
+          tar czf dsl-${{ matrix.target }}.tar.gz notices -C dist dsl
       - if: runner.os == 'macOS'
         name: Cross-build Intel macOS
         run: |
           blood build --release --target macos-x64 -o dist/dsl
           file dist/dsl | grep x86_64
-          tar czf dsl-macos-x64.tar.gz -C dist dsl
+          tar czf dsl-macos-x64.tar.gz notices -C dist dsl
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -61,7 +62,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build x64 and ARM64 with Blood and LLVM-MinGW
         shell: pwsh
         run: |
@@ -75,17 +76,20 @@ jobs:
           tar.exe -xf "$base/blood.zip" -C "$base/blood"
           tar.exe -xf "$base/llvm.zip" -C "$base"
           $env:Path = "$base/blood/bin;$base/llvm-mingw-20261215-ucrt-x86_64/bin;$env:Path"
+          blood pkg fetch
+          if($LASTEXITCODE){ throw "Cannot fetch pinned Blood packages" }
           foreach($arch in "x64","arm64"){
             ./build.ps1 -Arch $arch
             if($arch -eq "x64"){
               ./dsl.exe --version
               if((./dsl.exe plan grbl pause | ConvertFrom-Json).body -ne "!"){ throw "Smoke test failed" }
             }
-            Compress-Archive -LiteralPath dsl.exe -DestinationPath "dsl-windows-$arch.zip"
+            Compress-Archive -LiteralPath dsl.exe,notices -DestinationPath "dsl-windows-$arch.zip"
           }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: dsl-windows-*.zip
+
 
 
