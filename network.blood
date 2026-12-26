@@ -18,18 +18,21 @@ fn dial(server: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Pro
     std.sys.Net.connect(dest, .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
 }
 
-fn exchange(fd: std.os.Fd, head: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Problem } {
+fn exchange(fd: std.os.Fd, head: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Problem } {
     std.sys.Net.send(fd, head)?
     if body.len() > 0 { std.sys.Net.send(fd, body)? }
     let data = std.bytes.Bytes.new()
-    while std.sys.Net.recv_upto(fd, mut data, 65536)? > 0 {
+    std.sys.Net.set_nonblocking(fd,true)?
+    let deadline = std.sys.Clock.now()+90000000000u64
+    while receive(fd,mut data,deadline)? {
         require(data.len() < 268435456, "Reply too large")?
     }
+    require(std.sys.Clock.now() < deadline,"Response timeout. Verify device state before retrying.")?
     data
 }
 
-fn request(server: str, method: str, path: str, content: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Dns, std.sys.Env } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError } {
-    let key = std.sys.Env.var("DSL_API_KEY") ?? ""
+fn request(server: str, method: str, path: str, content: str, body: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Env } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError } {
+    let key = if content == "application/ipp" { "" } else { std.sys.Env.var("DSL_API_KEY") ?? "" }
     require(!key.contains("\r") && !key.contains("\n") && !server.contains("\r") && !server.contains("\n"), "Invalid header")?
     let h = "$method $path HTTP/1.0\r\nHost: $server\r\nConnection: close\r\n"
     if !key.is_empty() { h.push("X-Api-Key: $key\r\n") }
@@ -42,13 +45,22 @@ fn request(server: str, method: str, path: str, content: str, body: [u8]) -> std
     while i + 3 < buf.len() && !(buf[i] == 13 && buf[i+1] == 10 && buf[i+2] == 13 && buf[i+3] == 10) { i += 1 }
     require(i + 3 < buf.len(), "Incomplete HTTP response")?
     let headers = std.text.from_utf8_slice(buf[0..i])?.lines()
-    require(!headers.is_empty() && headers[0].contains(" 2"), "HTTP failure: ${headers[0]}")?
+    require(!headers.is_empty(),"Missing HTTP status")?
+    let parts = headers[0].split(" ")
+    require(parts.len() >= 2 && parts[1].starts_with("2"), "HTTP failure: ${headers[0]}")?
+    for line in headers {
+        if std.text.ascii_lower_str(line).starts_with("content-length:") {
+            let expected = (try std.num.parse_u64(line[15..line.len()].trim())).ok() ?? 999999999
+            require(buf.len() - i - 4 == expected,"Incomplete HTTP body")?
+        }
+        require(!std.text.ascii_lower_str(line).starts_with("transfer-encoding: chunked"),"Chunked HTTP/1.0 response not supported")?
+    }
     let result = std.bytes.Bytes.new()
     result.push_bytes(buf[i+4..buf.len()])
     result
 }
 
-fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
+fn http(endpoint: Endpoint, cmd: str, r: Request, v: str, dest: str, profile: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, std.sys.DnsError, std.json.Bad } {
     let server = endpoint.server
     let data = std.bytes.Bytes.new()
     let mime = "application/json"
@@ -104,3 +116,4 @@ fn endpoint_of(s: str) -> Endpoint fails { Problem } {
     }
     Endpoint { scheme:scheme.clone(),server:move server,prefix:move prefix }
 }
+

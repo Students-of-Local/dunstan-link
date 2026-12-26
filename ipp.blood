@@ -1,0 +1,133 @@
+namespace dsl
+
+// RFC 8010/8011. IPP is a binary envelope, including when carried over HTTP.
+fn attr(mut buf: std.bytes.Bytes, tag: u8, name: str, value: [u8]) fails { Problem } {
+    require(value.len() <= 65535 && name.len() <= 65535,"IPP attribute too large")?
+    buf.push_byte(tag)
+    buf.push_u16_be(name.len().to_u16())
+    buf.push_str(name)
+    buf.push_u16_be(value.len().to_u16())
+    buf.push_bytes(value)
+}
+fn document_type(path: str) -> str {
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".pdf") { return "application/pdf" }
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") { return "image/jpeg" }
+    if name.ends_with(".txt") { return "text/plain" }
+    if name.ends_with(".pwg") { return "image/pwg-raster" }
+    ""
+}
+fn ipp_header(uri: str, operation: u16, value: str, format: str) -> std.bytes.Bytes fails { Problem } {
+    let p = std.bytes.Bytes.new()
+    p.push_u16_be(257)
+    p.push_u16_be(operation)
+    p.push_u32_be(1)
+    p.push_byte(1)
+    attr(mut p,71,"attributes-charset","utf-8")?
+    attr(mut p,72,"attributes-natural-language","en")?
+    attr(mut p,69,"printer-uri",uri)?
+    if operation == 8 {
+        let id = std.bytes.Bytes.new()
+        id.push_u32_be(integer(value,2147483647)?.to_u32())
+        attr(mut p,33,"job-id",id.view_of())?
+    }
+    if operation == 2 {
+        let parts = value.replace("\\","/").split("/")
+        require(!format.is_empty(),"Specify --format with a supported MIME type")?
+        attr(mut p,66,"job-name",parts[parts.len()-1])?
+        attr(mut p,73,"document-format",format)?
+    }
+    if operation == 10 || operation == 11 {
+        let names: Vec<str> = ["job-id","job-name","job-state","job-state-reasons"]
+        if operation == 11 {
+            names = ["printer-name","printer-make-and-model","printer-state","printer-state-reasons","printer-is-accepting-jobs","document-format-supported","queued-job-count"]
+        }
+        let key = "requested-attributes"
+        for name in names {
+            attr(mut p,68,key,name)?
+            key = ""
+        }
+    }
+    p.push_byte(3)
+    p
+}
+fn ipp_value(tag: u8, data: [u8]) -> str fails { std.Malformed } {
+    if (tag == 33 || tag == 35) && data.len() == 4 {
+        return std.json.encode(std.bytes.load_u32_be(data,0))
+    }
+    if tag == 34 && data.len() == 1 { return std.json.encode(data[0] != 0) }
+    if tag >= 64 { return std.json.encode(std.text.from_utf8_slice(data)?) }
+    std.json.encode(std.enc.hex_str(data))
+}
+fn ipp_decode(b: [u8]) -> str fails { Problem, std.Malformed } {
+    require(b.len() >= 9 && std.bytes.load_u32_be(b,4) == 1,"Wrong IPP response or request ID")?
+    let code = std.bytes.load_u16_be(b,2)
+    require(code < 256,"IPP failure $code")?
+    let reply = "{\"status\":$code,\"groups\":["
+    let i: u64 = 8
+    let group = false
+    let field = false
+    let many = false
+    let pending = ""
+    while i < b.len() {
+        let tag = b[i]
+        i += 1
+        if tag < 16 {
+            if many { reply.push("]") } else if field { reply.push(pending) }
+            if group { reply.push("}") }
+            if tag == 3 { reply.push("]}"); return reply }
+            if group { reply.push(",") }
+            reply.push("{")
+            group = true
+            field = false
+            many = false
+            continue
+        }
+        require(group && i+2 <= b.len(),"Missing IPP group or name length")?
+        let n = std.bytes.load_u16_be(b,i).to_u64()
+        i += 2
+        require(i+n+2 <= b.len(),"Incomplete IPP name")?
+        let name = std.text.from_utf8_slice(b[i..i+n])?
+        i += n
+        let m = std.bytes.load_u16_be(b,i).to_u64()
+        i += 2
+        require(i+m <= b.len(),"Incomplete IPP value")?
+        let v = ipp_value(tag,b[i..i+m])?
+        i += m
+        if n > 0 {
+            if many { reply.push("]") } else if field { reply.push(pending) }
+            if field { reply.push(",") }
+            reply.push("${std.json.encode(name)}:")
+            field = true
+            many = false
+            pending = move v
+        } else {
+            require(field,"Missing IPP attribute name")?
+            if !many { reply.push("[$pending"); many = true }
+            reply.push(",$v")
+        }
+    }
+    fail Problem { message:"Missing end of IPP response" }
+}
+fn paper(o: Options, d: Device, ep: Endpoint, req: Request) -> str needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, std.sys.DnsError, std.Malformed } {
+    let op = integer(req.path,11)?.to_u16()
+    let fmt = o.values.lookup("--format") ?? document_type(req.body)
+    let data = ipp_header(d.address,op,req.body,fmt)?
+    if op == 2 { data.push_bytes(std.sys.Fs.read(req.body)?.view_of()) }
+    let path = if ep.prefix.is_empty() { "/" } else { ep.prefix.clone() }
+    let reply = request(ep.server,"POST",path,"application/ipp",data.view_of())?
+    ipp_decode(reply.view_of())?
+}
+test "IPP job id, duplicate attributes, truncated input" {
+    let h = ipp_header("ipp://example.org/ipp/print",8,"23","")?
+    assert std.bytes.load_u16_be(h.view_of(),2) == 8
+    let r = std.bytes.Bytes.new()
+    r.push_u16_be(257); r.push_u16_be(0); r.push_u32_be(1); r.push_byte(4)
+    attr(mut r,73,"formats","application/pdf")?
+    attr(mut r,73,"","text/plain")?
+    let partial: Option<str> = try ipp_decode(r.view_of())
+    assert partial.is_none()
+    r.push_byte(3)
+    assert ipp_decode(r.view_of())? == "{\"status\":0,\"groups\":[{\"formats\":[\"application/pdf\",\"text/plain\"]}]}"
+}
+

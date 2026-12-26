@@ -1,0 +1,176 @@
+namespace dsl
+
+// System serial APIs only. Open a COM port exclusively and never enumerate by
+// opening devices. On Unix, use a nonblocking tty and restore its initial state.
+extern service WinPort {
+    fn query(@ptr name: [u8], @ptr mut result: [u8], n: u32) -> u32 = "QueryDosDeviceA"
+    fn open_port(@ptr name: [u8], mode: u32, sharing: u32, sa: u64, disposition: u32, flags: u32, template: u64) -> i64 = "CreateFileA"
+    fn get_state(h: i64, @ptr mut data: [u32]) -> i32 = "GetCommState"
+    fn build_state(@ptr settings: [u8], @ptr mut data: [u32]) -> i32 = "BuildCommDCBA"
+    fn set_state(h: i64, @ptr data: [u32]) -> i32 = "SetCommState"
+    fn timeouts(h: i64, @ptr values: [u32]) -> i32 = "SetCommTimeouts"
+    fn read_bytes(h: i64, @ptr mut data: [u8], n: u32, @ptr mut used: [u32], reserved: u64) -> i32 = "ReadFile"
+    fn write_bytes(h: i64, @ptr data: [u8], n: u32, @ptr mut used: [u32], reserved: u64) -> i32 = "WriteFile"
+    fn close_port(h: i64) -> i32 = "CloseHandle"
+}
+extern service UnixPort {
+    fn open_port(@ptr name: [u8], flags: i32) -> i32 = "open"
+    fn get_state(h: i32, @ptr mut data: [u64]) -> i32 = "tcgetattr"
+    fn raw(@ptr mut data: [u64]) = "cfmakeraw"
+    fn set_speed(@ptr mut data: [u64], baud: u64) -> i32 = "cfsetspeed"
+    fn set_state(h: i32, when: i32, @ptr data: [u64]) -> i32 = "tcsetattr"
+    fn read_bytes(h: i32, @ptr mut data: [u8], n: u64) -> i64 fails { std.os.Errno } = "read"
+    fn write_bytes(h: i32, @ptr data: [u8], n: u64) -> i64 = "write"
+    fn close_port(h: i32) -> i32 = "close"
+}
+
+fn terminated(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(0)
+    b
+}
+
+fn ports() -> Vec<str> needs { WinPort, std.sys.Fs } fails { std.sys.IoError } {
+    let list: Vec<str> = Vec.new()
+    if std.os.target() is .Windows {
+        let buf: [u8; 1024] = [0;1024]
+        let n: u64 = 1
+        while n <= 256 {
+            let port = "COM$n"
+            let name = terminated(port)
+            if WinPort.query(name.view_of(),mut buf,1024) > 0 { list.push(port) }
+            n += 1
+        }
+    } else {
+        for entry in std.sys.Fs.list("/dev")? {
+            let s = entry.name
+            if tty_name(s) { list.push("/dev/$s") }
+        }
+    }
+    list
+}
+
+fn tty_name(s: str) -> bool {
+    (s.starts_with("ttyUSB") || s.starts_with("ttyACM") || s.starts_with("ttyS") || s.starts_with("ttyAMA") || s.starts_with("rfcomm") || s.starts_with("cu.") || s.starts_with("tty.")) && !s.contains("/") && !s.contains("\0")
+}
+fn speed_code(baud: u64) -> u64 fails { Problem } {
+    if !std.os.linux() { return baud }
+    match baud {
+        1200 => 9, 2400 => 11, 4800 => 12, 9600 => 13, 19200 => 14, 38400 => 15,
+        57600 => 4097, 115200 => 4098, 230400 => 4099, 460800 => 4100, 500000 => 4101,
+        576000 => 4102, 921600 => 4103, 1000000 => 4104, 2000000 => 4107,
+        _ => { fail Problem { message:"Unsupported Linux serial speed" } },
+    }
+}
+fn port_write(h: i64, bytes: [u8]) needs { WinPort, UnixPort } fails { Problem } {
+    require(bytes.len() <= 65535,"Serial command too long")?
+    if std.os.target() is .Windows {
+        let n: [u32;1] = [0;1]
+        let ok = WinPort.write_bytes(h,bytes,bytes.len().to_u32(),mut n,0)
+        require(ok != 0 && n[0].to_u64() == bytes.len(),"Short serial write. Check device before retrying")?
+    } else {
+        require(UnixPort.write_bytes(h.to_i32(),bytes,bytes.len()) == bytes.len().to_i64(),"Short serial write. Check device before retrying")?
+    }
+}
+fn port_read(h: i64, window: u64) needs { WinPort, UnixPort, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError, std.Malformed } {
+    let until = std.sys.Clock.now()+window
+    let buf: [u8;4096] = [0;4096]
+    while std.sys.Clock.now() < until {
+        let n: u64 = 0
+        if std.os.target() is .Windows {
+            let used: [u32;1] = [0;1]
+            require(WinPort.read_bytes(h,mut buf,4096,mut used,0) != 0,"Serial receive failed")?
+            n = used[0].to_u64()
+        } else {
+            let count = try { UnixPort.read_bytes(h.to_i32(),mut buf,4096)? } catch {
+                std.os.Errno { code } => {
+                    require(code == 11 || code == 35 || code == 4,"Serial read error $code")?
+                    0i64
+                },
+            }
+            n = count.to_u64()
+        }
+        if n == 0 { std.time.sleep(std.time.millis(10)) }
+        else {
+            let txt = std.text.from_utf8_slice(buf[0..n])?
+            emit("{\"frame\":${std.json.encode(txt)}}")?
+        }
+    }
+}
+fn port_session(h: i64, o: Options, d: Device, req: Request) needs { WinPort, UnixPort, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError, std.Malformed } {
+    let cmd = o.words[0]
+    let secs = if cmd == "watch" || cmd == "listen" { integer(o.words.get_cloned(1) ?? "5",86400)?.to_f64() } else { number(o,"--timeout",1.0)? }
+    let window = (secs*1000000000.0).to_u64()
+    if cmd == "shell" {
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 {
+            let batch = input.to_str()?
+            let lines = batch.split("\n")
+            input.clear()
+            let i: u64 = 0
+            while i+1 < lines.len() {
+                let line = lines[i].trim()
+                if line == ".exit" { return }
+                if !line.is_empty() {
+                    port_write(h,checked_plan(d.profile,"send",line)?.body)?
+                    port_read(h,window)?
+                }
+                i += 1
+            }
+            input.push_str(lines[i])
+        }
+        return
+    }
+    while true {
+        if req.method == "WRITE" {
+            port_write(h,req.body)?
+            emit("{\"sent\":${std.json.encode(req.body)}}")?
+        }
+        port_read(h,window)?
+        if cmd != "watch" { return }
+    }
+}
+
+fn serial(o: Options, d: Device, req: Request) needs { WinPort, UnixPort, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError, std.Malformed } {
+    let path = d.address
+    require(d.baud > 0 && d.baud <= 4000000,"Invalid serial rate")?
+    if std.os.target() is .Windows {
+        require(path.starts_with("COM") && path.len() > 3,"Expected COM port")?
+        let n = integer(path[3..path.len()],4096)?
+        let name = terminated("\\\\.\\COM$n")
+        let h = WinPort.open_port(name.view_of(),3221225472u32,0,0,3,0,0)
+        require(h != -1,"Cannot open $path")?
+        defer { let _ = WinPort.close_port(h) }
+        let cfg: [u32;16] = [0;16]
+        cfg[0] = 28
+        let settings = terminated("baud=${d.baud} parity=n data=8 stop=1")
+        require(WinPort.get_state(h,mut cfg) != 0 && WinPort.build_state(settings.view_of(),mut cfg) != 0 && WinPort.set_state(h,cfg) != 0,"Could not configure serial line")?
+        let times: [u32;5] = [4294967295u32,0,0,0,3000]
+        require(WinPort.timeouts(h,times) != 0,"Serial timeout configuration failed")?
+        port_session(h,o,d,req)?
+    } else {
+        require(path.starts_with("/dev/") && tty_name(path[5..path.len()]),"Expected a serial tty under /dev")?
+        let rate = speed_code(d.baud)?
+        let name = terminated(path)
+        let flags: i32 = if std.os.linux() { 2306 } else { 131078 }
+        let h = UnixPort.open_port(name.view_of(),flags)
+        require(h >= 0,"Cannot open $path")?
+        defer { let _ = UnixPort.close_port(h) }
+        let original: [u64;32] = [0;32]
+        require(UnixPort.get_state(h,mut original) == 0,"Not a tty")?
+        let cfg: [u64;32] = [0;32]
+        require(UnixPort.get_state(h,mut cfg) == 0,"Cannot read serial state")?
+        UnixPort.raw(mut cfg)
+        require(UnixPort.set_speed(mut cfg,rate) == 0 && UnixPort.set_state(h,0,cfg) == 0,"Unsupported serial configuration")?
+        defer { let _ = UnixPort.set_state(h,0,original) }
+        port_session(h.to_i64(),o,d,req)?
+    }
+}
+test "serial device names are restricted" {
+    assert tty_name("ttyUSB0")
+    assert tty_name("cu.usbmodem123")
+    assert !tty_name("ttyUSB/../../dev/null")
+    assert !tty_name("sda")
+}
+
